@@ -5,7 +5,10 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Mutex;
-use ttf_parser::{Face, GlyphId};
+use skrifa::charmap::Charmap;
+use skrifa::instance::{LocationRef, Size};
+use skrifa::metrics::{GlyphMetrics, Metrics};
+use skrifa::{FontRef, GlyphId, GlyphId16};
 
 use crate::unicode_width::{Cluster, consume_cluster, is_cjk_wide_char};
 
@@ -127,8 +130,10 @@ impl TextMeasurer {
         let mut loaded: Option<FontFace> = None;
         self.db.with_face_data(id, |data, index| {
             let bytes = data.to_vec();
-            if let Ok(face) = Face::parse(&bytes, index) {
-                let units_per_em = face.units_per_em().max(1);
+            if let Ok(font) = FontRef::from_index(&bytes, index) {
+                let units_per_em = Metrics::new(&font, Size::unscaled(), LocationRef::default())
+                    .units_per_em
+                    .max(1);
                 if let Some((font_path, meta_path)) = cache_paths(&family_key)
                     && !font_path.exists()
                 {
@@ -156,12 +161,17 @@ struct FontFace {
 
 impl FontFace {
     fn new(data: Vec<u8>, index: u32, units_per_em: u16) -> Self {
-        let ascii_advances = Face::parse(&data, index).ok().map(|parsed| {
+        let ascii_advances = FontRef::from_index(&data, index).ok().map(|font| {
+            let charmap = Charmap::new(&font);
+            let metrics = GlyphMetrics::new(&font, Size::unscaled(), LocationRef::default());
             let mut advances = [0u16; 128];
             for byte in 0u8..=127 {
                 let ch = byte as char;
-                if let Some(glyph_id) = parsed.glyph_index(ch) {
-                    advances[byte as usize] = parsed.glyph_hor_advance(glyph_id).unwrap_or(0);
+                if let Some(glyph_id) = charmap.map(ch) {
+                    advances[byte as usize] = metrics
+                        .advance_width(glyph_id)
+                        .map(|value| value.round() as u16)
+                        .unwrap_or(0);
                 }
             }
             advances
@@ -198,7 +208,9 @@ impl FontFace {
             return Some(width.max(0.0));
         }
 
-        let face = Face::parse(&self.data, self.index).ok()?;
+        let font = FontRef::from_index(&self.data, self.index).ok()?;
+        let charmap = Charmap::new(&font);
+        let metrics = GlyphMetrics::new(&font, Size::unscaled(), LocationRef::default());
         let scale = font_size / self.units_per_em as f32;
         let mut width = 0.0f32;
         let chars: Vec<char> = text.chars().collect();
@@ -229,7 +241,9 @@ impl FontFace {
             let glyph = if let Some(cached) = self.glyph_cache.get(&ch) {
                 *cached
             } else {
-                let glyph = face.glyph_index(ch).map(|id| id.0);
+                let glyph = charmap
+                    .map(ch)
+                    .and_then(|id| u16::try_from(u32::from(id)).ok());
                 self.glyph_cache.insert(ch, glyph);
                 glyph
             };
@@ -238,7 +252,10 @@ impl FontFace {
                 let advance = if let Some(value) = self.advance_cache.get(&glyph_id) {
                     *value
                 } else {
-                    let value = face.glyph_hor_advance(GlyphId(glyph_id)).unwrap_or(0);
+                    let value = metrics
+                        .advance_width(GlyphId::from(GlyphId16::new(glyph_id)))
+                        .map(|value| value.round() as u16)
+                        .unwrap_or(0);
                     self.advance_cache.insert(glyph_id, value);
                     value
                 };
@@ -292,8 +309,10 @@ fn load_cached_face(family_key: &str) -> Option<FontFace> {
     }
     let bytes = fs::read(font_path).ok()?;
     let index: u32 = fs::read_to_string(meta_path).ok()?.trim().parse().ok()?;
-    let face = Face::parse(&bytes, index).ok()?;
-    let units_per_em = face.units_per_em().max(1);
+    let font = FontRef::from_index(&bytes, index).ok()?;
+    let units_per_em = Metrics::new(&font, Size::unscaled(), LocationRef::default())
+        .units_per_em
+        .max(1);
     Some(FontFace::new(bytes, index, units_per_em))
 }
 
